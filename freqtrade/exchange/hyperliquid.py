@@ -9,7 +9,7 @@ from freqtrade.constants import BuySell
 from freqtrade.enums import MarginMode, TradingMode
 from freqtrade.exceptions import ExchangeError, OperationalException
 from freqtrade.exchange import Exchange
-from freqtrade.exchange.exchange_types import CcxtOrder, FtHas
+from freqtrade.exchange.exchange_types import CcxtOrder, CcxtPosition, FtHas
 from freqtrade.util.datetime_helpers import dt_from_ts
 
 
@@ -59,10 +59,125 @@ class Hyperliquid(Exchange):
 
     def market_is_tradable(self, market: dict[str, Any]) -> bool:
         parent_check = super().market_is_tradable(market)
+        hip3_dexes = self._config.get("exchange", {}).get("hip3_dexes", [])
 
-        # Exclude hip3 markets for now - which have the format XYZ:GOOGL/USDT:USDT -
-        # and XYZ:GOOGL as base
-        return parent_check and ":" not in market["base"]
+        # Allow HIP-3 markets (with ':' in base) only if hip3_dexes configured
+        if ":" in market["base"]:
+            return parent_check and bool(hip3_dexes)
+
+        return parent_check
+
+    def get_balances(self) -> dict:
+        """
+        Fetch balance including HIP-3 DEX balances if configured.
+
+        For Hyperliquid, this fetches balances from the default DEX and any
+        configured HIP-3 DEXes (e.g., 'xyz' for equities).
+        """
+        balances = super().get_balances()
+
+        # Fetch raw balance info (CCXT normalizes and removes 'info')
+        try:
+            raw_balance = self._api.fetch_balance()
+            if "info" in raw_balance:
+                balances["info"] = raw_balance["info"]
+        except Exception as e:
+            logger.warning(f"Could not fetch raw balance info: {e}")
+
+        # Fetch HIP-3 DEX balances if configured
+        hip3_dexes = self._config.get("exchange", {}).get("hip3_dexes", [])
+        if hip3_dexes:
+            balances = self._fetch_hip3_balances(hip3_dexes, balances)
+
+        return balances
+
+    def _fetch_hip3_balances(self, hip3_dexes: list[str], base_balance: dict) -> dict:
+        """Fetch balances from configured HIP-3 DEXes and merge them."""
+        logger.info(f"Fetching balances from {len(hip3_dexes)} HIP-3 DEX(es): {hip3_dexes}")
+
+        for dex in hip3_dexes:
+            try:
+                logger.debug(f"Fetching balance for HIP-3 DEX: {dex}")
+                dex_balance = self._api.fetch_balance({"dex": dex})
+
+                if not dex_balance or "info" not in dex_balance:
+                    logger.error(
+                        f"HIP-3 DEX '{dex}' returned invalid response. Check configuration."
+                    )
+                    continue
+
+                base_balance = self._merge_hip3_balances(base_balance, dex_balance)
+
+                positions_count = len(dex_balance.get("info", {}).get("assetPositions", []))
+                if positions_count > 0:
+                    logger.info(f"Merged {positions_count} position(s) from HIP-3 DEX '{dex}'")
+                else:
+                    logger.warning(f"HIP-3 DEX '{dex}' returned no positions")
+
+            except Exception as e:
+                logger.error(f"Could not fetch balance for HIP-3 DEX '{dex}': {e}")
+
+        return base_balance
+
+    def _merge_hip3_balances(self, base_balance: dict, new_balance: dict) -> dict:
+        """Merge balances from different Hyperliquid DEXes."""
+        # Merge assetPositions (raw API response)
+        if "info" in new_balance and "assetPositions" in new_balance.get("info", {}):
+            if "info" not in base_balance:
+                base_balance["info"] = {}
+            if "assetPositions" not in base_balance["info"]:
+                base_balance["info"]["assetPositions"] = []
+
+            new_positions = new_balance["info"]["assetPositions"]
+            base_balance["info"]["assetPositions"].extend(new_positions)
+            logger.debug(f"Merged {len(new_positions)} asset position(s) from HIP-3 DEX")
+
+        # Merge normalized CCXT balance structure (skip standard fields)
+        for currency, amount_info in new_balance.items():
+            if currency in ["info", "USDC", "free", "used", "total"]:
+                continue
+
+            if isinstance(amount_info, dict):
+                normalized_currency = currency.upper() if ":" in currency else currency
+                base_balance[normalized_currency] = amount_info
+                logger.debug(f"Added balance for currency: {normalized_currency}")
+
+        return base_balance
+
+    def fetch_positions(self, pair: str | None = None) -> list[CcxtPosition]:
+        """
+        Fetch positions including HIP-3 positions.
+
+        Hyperliquid supports fetching positions from different DEXes using the
+        'dex' parameter. This method fetches positions from the default DEX and
+        all configured HIP-3 DEXes.
+        """
+        # Fetch standard positions from default DEX
+        try:
+            if pair:
+                positions = self._api.fetch_positions([pair])
+            else:
+                positions = self._api.fetch_positions()
+        except Exception as e:
+            logger.warning(f"Could not fetch standard positions: {e}")
+            positions = []
+
+        # Fetch HIP-3 positions if configured
+        hip3_dexes = self._config.get("exchange", {}).get("hip3_dexes", [])
+        if hip3_dexes:
+            for dex in hip3_dexes:
+                try:
+                    logger.debug(f"Fetching positions from HIP-3 DEX: {dex}")
+                    hip3_positions = self._api.fetch_positions(params={"dex": dex})
+
+                    if hip3_positions:
+                        positions.extend(hip3_positions)
+                        logger.debug(f"Added {len(hip3_positions)} position(s) from DEX '{dex}'")
+
+                except Exception as e:
+                    logger.error(f"Could not fetch positions from HIP-3 DEX '{dex}': {e}")
+
+        return positions
 
     def get_max_leverage(self, pair: str, stake_amount: float | None) -> float:
         # There are no leverage tiers
